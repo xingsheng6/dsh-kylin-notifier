@@ -984,6 +984,37 @@ window.__ModuleLoader__.load({
       + '\n[data-shortcut-modal="settings"] button[class*="_save"]:hover,'
       + '\n[data-shortcut-modal="settings"] button[class*="_save"]:disabled:hover{'
       + 'background:rgba(0,122,255,.22) !important;}'
+      // DSH's SettingsForm disables the button until there is a net staged
+      // edit (reverting a control back to its original value clears dirty).
+      // Keep the idle state visibly clickable in soft blue; light it up in
+      // solid blue as soon as a real change exists.
+      + '\n[data-shortcut-modal="settings"] button[class*="_save"]:not(:disabled){'
+      + 'opacity:1 !important;cursor:pointer !important;'
+      + 'background:var(--blue,#007aff) !important;color:#fff !important;'
+      + 'border:1px solid var(--blue,#007aff) !important;border-radius:9px !important;'
+      + 'padding:8px 20px !important;font-size:12.5px !important;font-weight:600 !important;'
+      + 'box-shadow:0 3px 12px rgba(0,122,255,.32) !important;}'
+      + '\n[data-shortcut-modal="settings"] button[class*="_save"]:not(:disabled):hover{'
+      + 'background:#006be6 !important;box-shadow:0 4px 16px rgba(0,122,255,.42) !important;}'
+      // Press-rebound: squash to .86 on press, spring back with a small
+      // controlled overshoot and two fading oscillations on release.
+      + '\n[data-shortcut-modal="settings"] button[class*="_save"]{'
+      + 'transform-origin:center center;will-change:transform;'
+      + 'transition:background-color .18s ease,box-shadow .18s ease,'
+      + 'border-color .18s ease,transform .12s cubic-bezier(.2,.8,.3,1);}'
+      + '\n[data-shortcut-modal="settings"] button[class*="_save"].ksp-save-press{'
+      + 'transform:scale(.86) !important;'
+      + 'transition:transform 90ms cubic-bezier(.3,.7,.4,1) !important;}'
+      + '\n[data-shortcut-modal="settings"] button[class*="_save"].ksp-save-spring{'
+      + 'animation:kspSaveSpring 520ms both !important;}'
+      + '\n@keyframes kspSaveSpring{'
+      + '0%{transform:scale(.86)}'
+      + '36%{transform:scale(1.045)}'
+      + '60%{transform:scale(.986)}'
+      + '80%{transform:scale(1.006)}'
+      + '100%{transform:scale(1)}}'
+      + '\n@media (prefers-reduced-motion:reduce){'
+      + '[data-shortcut-modal="settings"] button[class*="_save"].ksp-save-spring{animation:none !important}}'
       + '\n.ksp-root .ksp-saved{'
       + 'display:inline-flex;align-items:center;margin-left:10px;font-size:12.5px;'
       + 'font-weight:600;color:var(--green);}';
@@ -1187,11 +1218,50 @@ window.__ModuleLoader__.load({
           handleSave(btn);
         };
         document.addEventListener('click', onSaveClick, true);
+        // Press-rebound physics on the footer button: press squashes to .86,
+        // release replays the spring keyframes above (small overshoot, damped
+        // settle). Pointer events also cover the disabled/no-net-change state,
+        // where our capture handler acts as the "sync footer state" save.
+        const findSaveBtn = (target) => target && typeof target.closest === 'function'
+          ? target.closest('button[class*="_save"]') : null;
+        const owns = (btn) => !!btn && root.isConnected
+          && root.parentElement && root.parentElement.contains(btn);
+        let pressedBtn = null;
+        const onSavePointerDown = (event) => {
+          const btn = findSaveBtn(event.target);
+          if (!owns(btn)) return;
+          pressedBtn = btn;
+          btn.classList.remove('ksp-save-spring');
+          btn.classList.add('ksp-save-press');
+        };
+        const onSavePointerEnd = () => {
+          const btn = pressedBtn;
+          pressedBtn = null;
+          if (!btn || !btn.isConnected) return;
+          btn.classList.remove('ksp-save-press');
+          btn.classList.remove('ksp-save-spring');
+          void btn.offsetWidth; // restart the spring even on rapid repeat clicks
+          btn.classList.add('ksp-save-spring');
+        };
+        const onSaveAnimEnd = (event) => {
+          const btn = findSaveBtn(event.target);
+          if (btn && event.animationName === 'kspSaveSpring') {
+            btn.classList.remove('ksp-save-spring');
+          }
+        };
+        document.addEventListener('pointerdown', onSavePointerDown, true);
+        document.addEventListener('pointerup', onSavePointerEnd, true);
+        document.addEventListener('pointercancel', onSavePointerEnd, true);
+        document.addEventListener('animationend', onSaveAnimEnd, true);
         return () => {
           root.removeEventListener('click', onClick);
           root.removeEventListener('input', onInput);
           root.removeEventListener('change', onInput);
           document.removeEventListener('click', onSaveClick, true);
+          document.removeEventListener('pointerdown', onSavePointerDown, true);
+          document.removeEventListener('pointerup', onSavePointerEnd, true);
+          document.removeEventListener('pointercancel', onSavePointerEnd, true);
+          document.removeEventListener('animationend', onSaveAnimEnd, true);
         };
       }, []);
 
