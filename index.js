@@ -14,6 +14,8 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { existsSync, realpathSync, readdirSync, appendFileSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 import { homedir } from 'node:os';
 import * as os from 'node:os';
 import { sep } from 'node:path';
@@ -115,6 +117,13 @@ const schema = schemaLib && typeof schemaLib.object === 'function' ? schemaLib :
 
 const DEFAULT_APP_NAME = 'DeepSeek Harness';
 const DEFAULT_ICON = 'dialog-information';
+// Fixed hook ports of the DSH Electron shell. MUST stay identical to
+// NOTIFY_PORT_CANDIDATES in dsh-electron/src/main.js and to
+// SHELL_PORT_CANDIDATES in the Python bridges: the shell takes the first free
+// one, everyone probes in this same order, and no file has to agree with
+// anything. Because the port never moves, a shell restart can never break
+// click-to-open.
+const SHELL_PORT_CANDIDATES = [17873, 17874, 17875, 17876, 17877];
 // Blank labels are intentional: UKUI's notification already ships a close
 // control, and the open action is drawn as an icon-only arrow button.
 const DEFAULT_ACTION_LABEL = '↗';
@@ -336,6 +345,10 @@ class BridgeClient {
     this.config = config;
     this.handle = undefined;
     this.pending = [];
+    // stdout is the reply channel: replies are newline-delimited JSON tagged
+    // with the request's op (see sendAndWait).
+    this.replyWaiters = new Set();
+    this.stdoutBuffer = '';
     this.starting = undefined;
     this.stderrTail = '';
     this.lifetime = new AbortController();
@@ -384,6 +397,25 @@ class BridgeClient {
     }
     if (!process.env.XDG_RUNTIME_DIR) {
       env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
+    }
+    // The session bus address is the one variable D-Bus tooling will happily
+    // guess wrong: without it, dbus-python derives a bus from XDG_RUNTIME_DIR
+    // and connects to *an* bus, yet UKUI's sidebar listens on the desktop
+    // session bus. Notify() then returns an id while no window is ever drawn,
+    // which showed up as "I heard the sound but saw nothing". dsh-web itself
+    // runs under systemd and has no DBUS_SESSION_BUS_ADDRESS, so build it from
+    // the runtime dir and pin the guid when the desktop publishes one.
+    if (!process.env.DBUS_SESSION_BUS_ADDRESS) {
+      const runtime = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
+      const socket = `${runtime}/bus`;
+      if (existsSync(socket)) {
+        let address = `unix:path=${socket}`;
+        try {
+          const guid = readFileSync(`${runtime}/bus_guid`, 'utf8').trim();
+          if (guid) address += `,guid=${guid}`;
+        } catch { /* older desktops do not publish a guid file */ }
+        env.DBUS_SESSION_BUS_ADDRESS = address;
+      }
     }
     return env;
   }
@@ -435,6 +467,35 @@ class BridgeClient {
       });
     }
 
+    // stdout is collect-mode (bounded to 4 KiB), so it is not a readable
+    // stream: poll the collected reader for complete newline-terminated lines
+    // and hand each one to the reply waiters. Polling also covers lines the
+    // child wrote during the spawn handshake.
+    if (handle.collected && handle.collected.stdout) {
+      let offset = 0;
+      const drain = () => {
+        if (this.closed || this.handle !== handle) return;
+        try {
+          const read = handle.collected.stdout.readFrom(offset);
+          if (read && typeof read.text === 'string' && read.text.length) {
+            offset = read.nextOffset;
+            this.stdoutBuffer += read.text;
+            let nl;
+            while ((nl = this.stdoutBuffer.indexOf('\n')) >= 0) {
+              const line = this.stdoutBuffer.slice(0, nl);
+              this.stdoutBuffer = this.stdoutBuffer.slice(nl + 1);
+              if (line.trim()) this.handleStdoutLine(line);
+            }
+            // Never let the buffer grow without bound if a reply never arrives.
+            if (this.stdoutBuffer.length > 8192) this.stdoutBuffer = this.stdoutBuffer.slice(-2048);
+          }
+        } catch { /* pipe closed */ }
+      };
+      const poll = setInterval(drain, 60);
+      poll.unref?.();
+      this.lifetime.signal.addEventListener('abort', () => clearInterval(poll), { once: true });
+    }
+
     // If the bridge dies, clear the handle so the next notification respawns
     // it, and flush any queued writes harmlessly.
     handle.done.then(
@@ -484,6 +545,45 @@ class BridgeClient {
     this.ensure().then((handle) => {
       if (handle) this.flushPending();
     });
+  }
+
+  /**
+   * Write one command and wait for its JSON reply on stdout.
+   *
+   * Replies are newline-delimited JSON carrying the request's `op`, so a late
+   * reply from a previous, timed-out request can never be mistaken for this
+   * one. Resolves null on timeout or when the bridge is gone; the caller then
+   * falls back to whatever it knows how to do on its own.
+   */
+  sendAndWait(obj, timeoutMs = 4000) {
+    return new Promise((resolveReply) => {
+      let settled = false;
+      const settle = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.replyWaiters.delete(waiter);
+        resolveReply(value);
+      };
+      const waiter = { op: obj.op, settle };
+      this.replyWaiters.add(waiter);
+      const timer = setTimeout(() => settle(null), timeoutMs);
+      timer.unref?.();
+      this.send(obj);
+    });
+  }
+
+  /**
+   * Feed one line of the bridge's stdout to the pending reply waiters.
+   * Called from the stdout listener registered in _start().
+   */
+  handleStdoutLine(line) {
+    let reply;
+    try { reply = JSON.parse(line); } catch { return; }
+    if (!reply || !reply.op) return;
+    for (const waiter of [...this.replyWaiters]) {
+      if (waiter.op === reply.op) waiter.settle(reply);
+    }
   }
 
   notify(command) {
@@ -595,6 +695,86 @@ function trimAudit() {
     const kept = text.split('\n').filter(Boolean).slice(-Math.floor(AUDIT_LIMIT / 2));
     writeFileSync(AUDIT_PATH, `${kept.join('\n')}\n`);
   } catch { /* ignore */ }
+}
+
+/**
+ * Pack all plugin diagnostics into a single .tar.gz in memory (no external
+ * archiver dependency): the permanent decision ledger, the service's own
+ * rolling log, a fresh journald slice, and the toast renderer's debug log.
+ * @returns {{ filename: string, buffer: Buffer }}
+ */
+function buildLogBundle() {
+  const readText = (path, limit = 4 * 1024 * 1024) => {
+    try {
+      if (!existsSync(path)) return `# (not present: ${path})\n`;
+      const buf = readFileSync(path);
+      const slice = buf.length > limit ? buf.subarray(buf.length - limit) : buf;
+      return (buf.length > limit ? `# (truncated to last ${limit} bytes)\n` : '') + slice.toString('utf8');
+    } catch (error) {
+      return `# (unreadable: ${path}: ${String(error && error.message || error)})\n`;
+    }
+  };
+  const serviceLogDir = resolve(homedir() || '/tmp', '.local', 'share', 'deepseek-harness-service');
+  const serviceLogs = [0, 1, 2, 3].map((i) => {
+    const path = resolve(serviceLogDir, i === 0 ? 'dsh-web.log' : `dsh-web.log.${i}`);
+    return `# ---- ${path} ----\n${readText(path)}`;
+  }).join('\n');
+  let journal = '';
+  try {
+    journal = execFileSync('journalctl', ['-u', 'dsh-web.service', '--since', '6 hours ago', '--no-pager'], {
+      encoding: 'utf8', timeout: 8000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch (error) {
+    journal = `# (journalctl unavailable: ${String(error && error.message || error)})\n`;
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const entries = [
+    ['README.txt', [
+      'dsh-kylin-notifier diagnostics bundle',
+      `exported_at: ${new Date().toISOString()}`,
+      `audit_path: ${AUDIT_PATH}`,
+      '',
+      'audit.jsonl     - permanent per-event decision ledger (clean UTF-8, most useful)',
+      'dsh-web.log     - service rolling log (stdout/stderr, rotated copies appended)',
+      'journal.txt     - journalctl -u dsh-web.service --since "6 hours ago"',
+      'kylin-toast.log - toast renderer / sound / jump diagnostics (debug mode)',
+      '',
+      'When reporting a problem, include the approximate time and symptom.',
+      '',
+    ].join('\n')],
+    ['audit.jsonl', readText(AUDIT_PATH)],
+    ['dsh-web.log', serviceLogs],
+    ['journal.txt', journal],
+    ['kylin-toast.log', readText('/tmp/kylin-toast.log')],
+  ];
+
+  // POSIX ustar: 512-byte header, file bytes padded to 512, 1024 zero bytes.
+  const header = (name, size) => {
+    const block = Buffer.alloc(512);
+    block.write(name, 0, 100, 'utf8');
+    block.write('0000644\0', 100, 8, 'ascii');
+    block.write('0000000\0', 108, 8, 'ascii');
+    block.write('0000000\0', 116, 8, 'ascii');
+    block.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+    block.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0', 136, 12, 'ascii');
+    block.fill(32, 148, 156); // checksum field initially spaces
+    block.write('0', 156, 1, 'ascii');
+    block.write('ustar\0', 257, 6, 'ascii');
+    block.write('00', 263, 2, 'ascii');
+    let sum = 0;
+    for (const byte of block) sum += byte;
+    block.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+    return block;
+  };
+  const parts = [];
+  for (const [name, text] of entries) {
+    const data = Buffer.from(text, 'utf8');
+    parts.push(header(name, data.length), data);
+    const pad = (512 - (data.length % 512)) % 512;
+    if (pad) parts.push(Buffer.alloc(pad));
+  }
+  parts.push(Buffer.alloc(1024));
+  return { filename: `kylin-notifier-logs-${stamp}.tar.gz`, buffer: gzipSync(Buffer.concat(parts), { level: 6 }) };
 }
 
 const liveFacts = {
@@ -724,19 +904,34 @@ function installSettingsService(ctx, read, persist, onTest) {
                 recent = [{ error: String(error && error.message || error) }];
               }
             }
-            sendJson(res, 200, {
-              ok: true,
-              probe: inspectSettingsEntry(ctx),
-              live: { ...liveFacts },
-              auditPath: AUDIT_PATH,
-              audit: recent,
-            });
-            return;
-          }
-          sendJson(res, 200, { ok: true, settings: read() });
+          sendJson(res, 200, {
+            ok: true,
+            probe: inspectSettingsEntry(ctx),
+            live: { ...liveFacts },
+            auditPath: AUDIT_PATH,
+            audit: recent,
+          });
           return;
         }
-        if (url.searchParams.get('action') === 'reload') {
+        if (url.searchParams.get('logs') === '1') {
+          try {
+            const { filename, buffer } = buildLogBundle();
+            res.writeHead(200, {
+              'content-type': 'application/gzip',
+              'content-disposition': `attachment; filename="${filename}"`,
+              'content-length': buffer.length,
+              'cache-control': 'no-store',
+            });
+            res.end(buffer);
+          } catch (error) {
+            sendJson(res, 500, { ok: false, error: String(error && error.message || error) });
+          }
+          return;
+        }
+        sendJson(res, 200, { ok: true, settings: read() });
+        return;
+      }
+      if (url.searchParams.get('action') === 'reload') {
           try {
             await reloadSelf(ctx);
             sendJson(res, 200, { ok: true, reloaded: true });
@@ -882,7 +1077,20 @@ async function apply(ctx, config) {
   ctx.inject(['connection'], (connectionCtx) => {
     const connection = connectionCtx.connection;
     if (connection && typeof connection.authenticatedUrl === 'function') {
-      authenticatedUrl = (base) => connection.authenticatedUrl(base);
+      // The connection service THROWS when the web app is not up yet (the
+      // first turn right after a restart, before the listener advertises a
+      // URL). A notification must never fail because of that: fall back to the
+      // raw base and let the deep link open without a token.
+      authenticatedUrl = (base) => {
+        if (!base) return base;
+        try {
+          const value = connection.authenticatedUrl(base);
+          return typeof value === 'string' && value ? value : base;
+        } catch (err) {
+          debug('authenticatedUrl failed, using raw base:', String(err && err.message || err));
+          return base;
+        }
+      };
     } else {
       debug('connection.authenticatedUrl unavailable; using raw base url');
     }
@@ -1029,7 +1237,7 @@ async function apply(ctx, config) {
           }
           const allowed = rateAllowed(String(id));
           audit({ ev: 'turn/end', session: String(id), turn: payload.turn, kind, topic, status, sent: allowed, gate: allowed ? '' : 'minInterval' });
-          if (allowed) sendForSession(String(id), topic, status);
+          if (allowed) sendForSession(String(id), topic, status).catch(() => {});
         } catch (err) {
           audit({ ev: 'turn/end', session: String(id), kind, sent: false, gate: 'exception', error: String(err && err.stack || err) });
           debug('complete notification failed:', String(err && err.stack || err));
@@ -1045,7 +1253,7 @@ async function apply(ctx, config) {
         approvalKeys.set(String(payload.id ?? ''), { session: String(id) });
         const allowed = rateAllowed(String(id));
         audit({ ev: 'approval/asked', session: String(id), tool: payload.toolName, topic, sent: allowed, gate: allowed ? '' : 'minInterval' });
-        if (allowed) sendForSession(String(id), topic, '请到 DeepSeek Harness 中确认');
+        if (allowed) sendForSession(String(id), topic, '请到 DeepSeek Harness 中确认').catch(() => {});
       } catch (err) {
         debug('approval notification failed:', String(err && err.stack || err));
       }
@@ -1077,6 +1285,8 @@ async function apply(ctx, config) {
   // ourselves: next() is always returned/awaited.
   ctx.on('user-questions/request', async (request, next) => {
     settings = read();
+    debug('question/request arrived hasAgent', String(Boolean(request && request.agent)),
+      'hasQuestions', String(Boolean(request && request.questions && request.questions.length)));
     if (!settings.enabled || !settings.notifyOnQuestion) return next();
     try {
       const agent = request && request.agent;
@@ -1085,9 +1295,20 @@ async function apply(ctx, config) {
       const questions = (request && request.questions) || [];
       const first = questions[0];
       const sessionId = id ? String(id) : '';
+      debug('question/request sessionId', String(sessionId), 'questions', String(questions.length),
+        'topic', String(first && (first.question || first.header || first.id) || '').slice(0, 40));
       const topic = sessionId ? conversationLabel(session, sessionId) : '';
-      if (sessionId && rateAllowed(sessionId)) sendForSession(sessionId, topic, '请到 DeepSeek Harness 中回答');
+      if (sessionId && rateAllowed(sessionId)) {
+        audit({ ev: 'user-questions/request', session: sessionId, count: questions.length, topic, sent: true });
+        sendForSession(sessionId, topic, '请到 DeepSeek Harness 中回答').catch(() => {});
+      } else if (sessionId) {
+        audit({ ev: 'user-questions/request', session: sessionId, count: questions.length, topic, sent: false, gate: 'minInterval' });
+      } else {
+        audit({ ev: 'user-questions/request', session: '', count: questions.length, sent: false, gate: 'noSessionId' });
+        debug('question notification skipped: no session id on request');
+      }
     } catch (err) {
+      audit({ ev: 'user-questions/request', sent: false, gate: 'exception', error: String(err) });
       debug('question notification failed:', String(err));
     }
     return next();
@@ -1115,7 +1336,7 @@ async function apply(ctx, config) {
     try { client.dispose(); } catch { /* already gone */ }
   }
 
-  function sendForSession(sessionId, summary, body) {
+  async function sendForSession(sessionId, summary, body) {
     settings = read();
     // Pick the backend for the settings in force right now. `bridge` only
     // caches the client of the style that is currently selected; when the
@@ -1138,9 +1359,13 @@ async function apply(ctx, config) {
       }
     }
     bridge = client;
-    const base = advertisedUrl || (typeof ctx.get('webApp')?.getAdvertisedUrl === 'function'
-      ? ctx.get('webApp').getAdvertisedUrl()
-      : '');
+    let base = advertisedUrl || '';
+    if (!base) {
+      try {
+        const app = ctx.get(settings.webAppService) || ctx.get('webApp');
+        if (app && typeof app.getAdvertisedUrl === 'function') base = app.getAdvertisedUrl() || '';
+      } catch { /* service not ready */ }
+    }
     const url = sessionId
       ? withSessionHash(authenticatedUrl(base || ''), sessionId)
       : authenticatedUrl(base || '');
@@ -1191,7 +1416,7 @@ async function apply(ctx, config) {
   sendTestRef = (summary, body) => {
     const current = read();
     if (!current.enabled) return;
-    sendForSession(`test:${Date.now().toString(36)}`, summary, body);
+    sendForSession(`test:${Date.now().toString(36)}`, summary, body).catch(() => {});
   };
 
   // "Do not spam one conversation": a completed turn right after another one

@@ -117,6 +117,11 @@ PANEL_PAD_X_RIGHT = 30
 # which is writable without root. San Francisco cannot be shipped (Apple's
 # licence forbids redistributing it); Inter is the closest open substitute.
 _PY_DIR = os.path.dirname(os.path.abspath(__file__))
+# Fixed hook ports of the DSH Electron shell. MUST stay identical to
+# NOTIFY_PORT_CANDIDATES in dsh-electron/src/main.js and to
+# SHELL_PORT_CANDIDATES in notify_bridge.py: the shell takes the first free
+# one, we probe in the same order, and no file has to agree with anything.
+SHELL_PORT_CANDIDATES = (17873, 17874, 17875, 17876, 17877)
 # fonts/ sits either beside the bridge (installed bundle) or two levels up
 # (source checkout: <plugin>/fonts next to <plugin>/bundle/bridge).
 FONT_DIR_CANDIDATES = (
@@ -1204,16 +1209,22 @@ class ToastApp:
     def open_url(self, url, session):
         """Open the conversation in the shell when it is running, else a browser.
 
-        The Electron shell writes the port of its loopback callback server into
-        the service directory on startup. Posting the deep link there makes the
-        shell navigate its *existing* window, which is what "open the
-        conversation" is supposed to mean; falling back to xdg-open would spawn
-        a second copy of the UI in a browser tab instead.
+        The Electron shell binds a FIXED port from SHELL_PORT_CANDIDATES (the
+        matching list lives in dsh-electron's src/main.js). Probing those ports
+        directly is what makes click-to-open survive anything: a shell restart
+        cannot move the port, so no cached state can go stale. When a shell is
+        running we never fall back to a browser -- that would spawn a second
+        copy of the UI, which is not what "open the conversation" means.
         """
         if not url:
             return
-        if self._open_in_shell(url, session):
-            log("opened in shell", session or "-")
+        port = self._shell_port(probe=True)
+        if port is not None:
+            if self._open_in_shell(url, session):
+                log("opened in shell", session or "-")
+                return
+            # A shell is listening but refused the jump: do not open a browser.
+            log("shell refused the jump; leaving the app alone")
             return
         self._open_in_browser(url, session)
 
@@ -1232,109 +1243,43 @@ class ToastApp:
         return port if 0 < port < 65536 else None
 
     @staticmethod
-    def _write_port_file(port):
-        """Refresh the cached port so successive clicks skip discovery."""
-        path = ToastApp._port_file()
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            # Atomic replace so a concurrent reader never sees a partial port.
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                handle.write(str(port))
-            os.replace(tmp, path)
-        except Exception as error:
-            log("could not refresh notify-port file:", error)
+    def _shell_port(probe=False):
+        """Port of a live Electron shell hook, or None.
 
-    @staticmethod
-    def _listening_socket_inodes():
-        """Map socket inode -> listening TCP port from /proc (IPv4 + IPv6)."""
-        inodes = {}
-        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-            try:
-                with open(table, "r", encoding="utf-8") as handle:
-                    lines = handle.read().splitlines()[1:]
-            except Exception:
-                continue
-            for line in lines:
-                fields = line.split()
-                # st == 0A means TCP_LISTEN; field 1 is local_address (hex
-                # ip:port), field 9 is the socket inode.
-                if len(fields) > 9 and fields[3] == "0A":
-                    try:
-                        port = int(fields[1].rsplit(":", 1)[1], 16)
-                    except (ValueError, IndexError):
-                        continue
-                    if 0 < port < 65536:
-                        inodes[fields[9]] = port
-        return inodes
-
-    @staticmethod
-    def _electron_pids():
-        """PIDs of the DSH Electron shell's main process (not its helpers)."""
-        import glob
-
-        pids = []
-        for cmdline in glob.glob("/proc/[0-9]*/cmdline"):
-            try:
-                with open(cmdline, "rb") as handle:
-                    cmd = handle.read().replace(b"\0", b" ").decode("utf-8", "ignore")
-            except Exception:
-                continue
-            low = cmd.lower()
-            # The main process runs `.../electron <app-dir>` with no --type=;
-            # zygote/gpu/renderer helpers all carry --type= and share no
-            # listening socket, so excluding them is both faster and safer.
-            if "electron" in low and "dsh-electron-shell" in low and "--type=" not in low:
-                try:
-                    pids.append(int(cmdline.split("/")[2]))
-                except (ValueError, IndexError):
-                    pass
-        return pids
-
-    @staticmethod
-    def _discover_shell_ports():
-        """Loopback ports currently listened on by the Electron shell's main
-        process, found live from /proc.
-
-        This is the hardening: the port file is written once at shell startup
-        and goes stale whenever the shell restarts. Rather than trust it, we
-        look for listening sockets actually held by the Electron shell.
+        The shell binds a FIXED port from SHELL_PORT_CANDIDATES (kept identical
+        to NOTIFY_PORT_CANDIDATES in dsh-electron/src/main.js). Because the
+        port never moves, there is no cached state to go stale -- the old
+        "read a file written once at startup" scheme is exactly what sent users
+        to a browser after a shell restart. The legacy port file is consulted
+        ONLY as a last-resort compatibility candidate for shells built before
+        the fixed-port protocol, and it is probed like any other candidate.
         """
-        inodes = ToastApp._listening_socket_inodes()
-        ports = set()
-        for pid in ToastApp._electron_pids():
-            fd_dir = "/proc/%d/fd" % pid
-            try:
-                fds = os.listdir(fd_dir)
-            except Exception:
-                continue
-            for fd in fds:
-                try:
-                    target = os.readlink(os.path.join(fd_dir, fd))
-                except Exception:
-                    continue
-                if target.startswith("socket:["):
-                    port = inodes.get(target[len("socket:[") : -1])
-                    if port:
-                        ports.add(port)
-        return ports
+        candidates = list(SHELL_PORT_CANDIDATES)
+        legacy = ToastApp._read_port_file()
+        if legacy and legacy not in candidates:
+            candidates.append(legacy)
+        if not probe:
+            # Cheap path (used while forwarding a card to the shell): report
+            # the first candidate that is actually accepting connections.
+            for port in candidates:
+                if ToastApp._port_open(port):
+                    return port
+            return None
+        for port in candidates:
+            if ToastApp._port_open(port):
+                return port
+        return None
 
     @staticmethod
-    def _shell_port():
-        # Trust the cached port only if a live Electron listener still holds
-        # it. Otherwise rediscover from /proc and refresh the file, so a shell
-        # restart no longer breaks click-to-open.
-        cached = ToastApp._read_port_file()
-        live = ToastApp._discover_shell_ports()
-        if cached is not None and cached in live:
-            return cached
-        if live:
-            discovered = sorted(live)[0]
-            if discovered != cached:
-                log("notify-port refreshed:", cached, "->", discovered)
-                ToastApp._write_port_file(discovered)
-            return discovered
-        return cached  # shell not listening; return cached so urlopen fails fast
+    def _port_open(port, timeout=0.15):
+        import socket
+
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout) as sock:
+                sock.settimeout(timeout)
+                return True
+        except Exception:
+            return False
 
     def _forward_to_shell_html(self, payload):
         """Ask the Electron shell to render the macOS-glass HTML card.
