@@ -1,0 +1,18 @@
+{
+  "screenshots": [
+    {
+      "path": "assets/screenshots/settings-top.png",
+      "alt": {
+        "zh": "通知设置页：总开关、消息提醒时机与频率控制，右上角为导出日志按钮。",
+        "en": "Notification settings page: master switch, timing and frequency controls, with the export-logs button at top right."
+      }
+    },
+    {
+      "path": "assets/screenshots/settings-style.png",
+      "alt": {
+        "zh": "通知样式区：仿 macOS 卡片风格、配色、弹出位置、入场动效与 17 种提示音试听选择。",
+        "en": "Style section: macOS-like card style, colour scheme, popup position, entrance animation and audition of 17 notification sounds."
+      }
+    }
+  ]
+}
